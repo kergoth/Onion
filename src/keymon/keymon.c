@@ -46,108 +46,10 @@
 #define PF_KTHREAD 0x00200000
 
 // for suspend / hibernate
-#define CHECK_SEC 15   // Interval sec to check hibernate/adc
+#define CHECK_SEC 15   // Interval sec to check hibernate/adc (用作默认值)
 #define SHUTDOWN_MIN 1 // Minutes to power off after hibernate
 #define REPEAT_SEC(val) ((val * 1000 - 250) / 50)
 #define PIDMAX 32
-
-// MMF headphone jack GPIO detection
-// Credit to Tenlevels for original patch, minor modifications made for device model check.
-#define HEADPHONE_DETECT_GPIO "/sys/class/gpio/gpio45/value"
-#define AUDIO_SWITCH_GPIO "/sys/class/gpio/gpio44/value"
-#define GPIO_EXPORT_PATH "/sys/class/gpio/export"
-#define GPIO45_DIRECTION "/sys/class/gpio/gpio45/direction"
-#define GPIO44_DIRECTION "/sys/class/gpio/gpio44/direction"
-
-static bool headphone_jack_available = false;
-static int last_jack_state = -1;
-
-static void gpioWriteInt(const char *path, int value)
-{
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%d", value);
-        fclose(f);
-    }
-}
-
-static void gpioWriteStr(const char *path, const char *str)
-{
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%s", str);
-        fclose(f);
-    }
-}
-
-static int gpioReadInt(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return -1;
-    int val = -1;
-    if (fscanf(f, "%d", &val) != 1)
-        val = -1;
-    fclose(f);
-    return val;
-}
-
-static void initHeadphoneJack(void)
-{
-    if (DEVICE_ID != MIYOO285) {
-        headphone_jack_available = false;
-        return;
-    }
-
-    // Export GPIO 45 (headphone detect) if not already exported
-    if (access(HEADPHONE_DETECT_GPIO, F_OK) != 0) {
-        gpioWriteInt(GPIO_EXPORT_PATH, 45);
-        usleep(50000);
-    }
-
-    // Export GPIO 44 (audio switch) if not already exported
-    if (access(AUDIO_SWITCH_GPIO, F_OK) != 0) {
-        gpioWriteInt(GPIO_EXPORT_PATH, 44);
-        usleep(50000);
-    }
-
-    // Set GPIO 45 as input (headphone detect)
-    if (access(GPIO45_DIRECTION, F_OK) == 0)
-        gpioWriteStr(GPIO45_DIRECTION, "in");
-
-    // Set GPIO 44 as output (audio switch)
-    if (access(GPIO44_DIRECTION, F_OK) == 0)
-        gpioWriteStr(GPIO44_DIRECTION, "out");
-
-    headphone_jack_available = (access(HEADPHONE_DETECT_GPIO, F_OK) == 0);
-
-    // Initialize audio routing based on current jack state
-    if (headphone_jack_available) {
-        last_jack_state = gpioReadInt(HEADPHONE_DETECT_GPIO);
-        if (last_jack_state != -1)
-            gpioWriteInt(AUDIO_SWITCH_GPIO, last_jack_state);
-    }
-}
-
-static void checkHeadphoneJack(void)
-{
-    if (!headphone_jack_available)
-        return;
-
-    int current_state = gpioReadInt(HEADPHONE_DETECT_GPIO);
-    if (current_state == -1)
-        return;
-
-    if (current_state != last_jack_state) {
-        last_jack_state = current_state;
-        // Switch audio routing: 1 = headphones, 0 = speaker
-        gpioWriteInt(AUDIO_SWITCH_GPIO, current_state);
-
-        // Restore volume when headphones connected
-        if (current_state == 1)
-            setVolume(settings.mute ? 0 : settings.volume);
-    }
-}
 
 uint32_t suspendpid[PIDMAX];
 
@@ -361,32 +263,44 @@ void deepsleep(void)
 //
 void suspend_exec(int timeout)
 {
+    bool stay_awake = timeout == -1;
     keyinput_disable();
 
     // pause playActivity
     system("playActivity stop_all");
 
-    if (temp_flag_get("stay_awake")) {
-        // stay awake (keep processes running and volume on)
-        timeout = -1; // no timeout
-    }
-    else {
-        // suspend processes
+    // suspend
+    if (!stay_awake) {
         suspend(0);
         setVolume(0);
     }
     rumble(0);
     display_setBrightnessRaw(0);
-    display_off();
+    
+    // Use hardware screen blanking for better power saving on flip devices
+    if (DEVICE_ID == MIYOO285) {
+        display_blank();
+        display_off();
+     
+    }
+    else {
+        display_off();
+    }
+    
     system_powersave_on();
 
     uint32_t repeat_power = 0;
     uint32_t killexit = 0;
+    int lid_check_counter = 0;
     int suspend_lid_state = read_lid_state(); // Store initial lid state
-    int suspend_start = getMilliseconds();
+    int last_lid_state = suspend_lid_state; // 在挂起期间跟踪最后状态
 
-    // Use shorter poll timeout for lid detection on flip devices
-    int poll_timeout = (DEVICE_ID == MIYOO285) ? 500 : ((timeout == -1) ? -1 : timeout);
+    /*
+     * Instead of blocking for the whole `timeout`, poll in 1s increments so
+     * we can check the hardware lid sensor frequently (and wake when opened).
+     */
+    int remaining = timeout;
+    int poll_timeout = (timeout <= 0) ? 1000 : 1000; // 1s chunks; -1 (stay awake) handled
 
     while (1) {
         int ready = poll(fds, 1, poll_timeout);
@@ -396,6 +310,20 @@ void suspend_exec(int timeout)
             if ((ev.type != EV_KEY) || (ev.value > REPEAT))
                 continue;
             if (ev.code == HW_BTN_POWER) {
+                /* If the lid is closed, ignore short power presses (PRESSED/RELEASED)
+                 * while suspended — but allow REPEAT (long-press) so user can still
+                 * force shutdown. */
+                if (last_lid_state == 0) {
+                    if (ev.value == REPEAT) {
+                        if (++repeat_power >= REPEAT_SEC(5)) {
+                            short_pulse();
+                            killexit = 1;
+                            break;
+                        }
+                    }
+                    /* ignore PRESSED and RELEASED when lid closed */
+                    continue;
+                }
                 if (ev.value == RELEASED)
                     break;
                 else if (ev.value == PRESSED)
@@ -417,64 +345,106 @@ void suspend_exec(int timeout)
                     break;
                 }
             }
-        }
-        else if (!ready && !battery_isCharging()) {
-            // Check lid state on flip devices before shutdown
+
+
             if (DEVICE_ID == MIYOO285) {
                 int current_lid = read_lid_state();
-                if (current_lid == 1 && suspend_lid_state == 0) {
-                    print_debug("Lid opened during suspend, waking up");
-                    break;
-                }
-                suspend_lid_state = current_lid;
-                if (timeout != -1 &&
-                    (getMilliseconds() - suspend_start) >= timeout) {
-                    // Timeout elapsed: match non-flip shutdown behavior
-                    system_powersave_off();
-                    resume();
-                    usleep(150000);
-                    deepsleep();
-                }
-                continue;
+                if (current_lid != -1)
+                    last_lid_state = current_lid; /* update last observed when events arrive */
             }
+        }
 
-            // Original timeout shutdown behavior (non-flip devices)
-            system_powersave_off();
-            resume();
-            usleep(150000);
-            deepsleep();
+        /* Periodically check lid sensor even if no input event occurred. If
+         * the lid transitions from closed->open at any time during suspend we
+         * should wake. We compare against last_lid_state which is updated
+         * when events occur or on these periodic checks, so close->open
+         * sequences are detected. */
+        if (DEVICE_ID == MIYOO285) {
+            lid_check_counter++;
+            if (lid_check_counter >= 1) { /* check every loop (1s) */
+                lid_check_counter = 0;
+                int current_lid = read_lid_state();
+                if (current_lid == -1) {
+                    /* sensor read failed - ignore */
+                } else {
+                    if (current_lid != last_lid_state) {
+                        /* state changed */
+                        char dbg_msg[128];
+                        snprintf(dbg_msg, sizeof(dbg_msg), "Lid state changed during suspend: %d -> %d", last_lid_state, current_lid);
+                        print_debug(dbg_msg);
+                        if (current_lid == 1) {
+                            /* 去抖动: ensure lid stays open briefly before waking */
+                            msleep(100);
+                            int stable_lid = read_lid_state();
+                            if (stable_lid == 1) {
+                                print_debug("Lid opened during suspend, waking up");
+                                /* create a short-lived marker so main loop won't
+                                 * immediately interpret a recent close/open sequence
+                                 * as a new close and re-suspend. */
+                                system("touch /tmp/.lid_woke");
+                                break;
+                            }
+                            else {
+                                /* sensor bounced back to closed; update state and continue */
+                                last_lid_state = stable_lid;
+                            }
+                        }
+                        last_lid_state = current_lid;
+                    }
+                }
+            }
+        }
+
+        /* If a finite timeout was supplied and we've exhausted it, exit loop
+         * as if the timeout expired (wake to resume). */
+        if (timeout > 0 && remaining == 0) {
+            break;
         }
     }
 
     // resume
     system_powersave_off();
-
     if (killexit) {
         resume();
         usleep(150000);
         suspend(2);
         usleep(400000);
     }
-    display_on();
+    
+    // Restore display with proper unblanking on flip devices
+    
+    if (DEVICE_ID == MIYOO285) {
+        display_on();
+        display_unblank();
+                   
+    }
+    else {
+        display_on();
+    }
+    
     display_setBrightness(settings.brightness);
     setVolume(settings.mute ? 0 : settings.volume);
+    
+    // Clear input buffer to prevent buffered keypresses from affecting menu
+//    struct input_event flush_ev;
+//    while (read(input_fd, &flush_ev, sizeof(flush_ev)) > 0) {
+        // Drain any pending events
+//    }
+    
     if (!killexit) {
         resume();
         system("playActivity resume");
     }
 
     keyinput_enable();
+
 }
 
 void turnOffScreen(void)
 {
-    if (settings.sleep_timer == 0) {
-        suspend_exec(-1); // no sleep timeout
-    }
-    else {
-        int timeout = (settings.sleep_timer + SHUTDOWN_MIN) * 60000;
-        suspend_exec(timeout);
-    }
+    int timeout = (settings.sleep_timer + SHUTDOWN_MIN) * 60000;
+    bool stay_awake = settings.sleep_timer == 0 || temp_flag_get("stay_awake");
+    suspend_exec(stay_awake ? -1 : timeout);
 }
 
 /**
@@ -558,21 +528,21 @@ int read_lid_state(void)
     if (DEVICE_ID != MIYOO285) {
         return -1; // Not a flip
     }
-
+    
     FILE *fp = fopen("/sys/devices/soc0/soc/soc:hall-mh248/hallvalue", "r");
     if (!fp) {
         return -1; // Error reading lid state
     }
-
+    
     char buf[2];
     size_t read_bytes = fread(buf, 1, 1, fp);
     fclose(fp);
-
+    
     if (read_bytes != 1) {
         return -1;
     }
-
-    return (buf[0] == '1') ? 1 : 0; // '1' = open, '0' = closed
+    
+    return (buf[0] == '1') ? 1 : 0;  // '1' = open, '0' = closed
 }
 
 //
@@ -587,16 +557,15 @@ int main(void)
     log_setName("keymon");
 
     getDeviceModel();
-
+    
     printf_debug("Device detected: DEVICE_ID=%d (283=MM, 285=Flip, 354=Plus)", DEVICE_ID);
 
-    if (HAS_AXP()) {
+    if (DEVICE_ID == MIYOO285 || DEVICE_ID == MIYOO354) {
         // set hardware poweroff time to 10s
         axp_write(0x36, axp_read(0x36) | 3);
     }
 
     settings_init();
-    initHeadphoneJack();
 
     // Set Initial Volume / Brightness
     setVolume(settings.mute ? 0 : settings.volume);
@@ -642,6 +611,8 @@ int main(void)
     int last_lid_state = -1;
     int current_lid_state = -1;
 
+
+
     if (DEVICE_ID == MIYOO285) {
         last_lid_state = read_lid_state();
         current_lid_state = last_lid_state;
@@ -650,8 +621,7 @@ int main(void)
             print_debug("Warning: Unable to read lid state, assuming open");
             last_lid_state = 1;
             current_lid_state = 1;
-        }
-        else {
+        } else {
             printf_debug("Initial lid state: %s", last_lid_state == 1 ? "open" : "closed");
         }
     }
@@ -665,10 +635,10 @@ int main(void)
     time_t fav_last_modified = time(NULL);
 
     while (1) {
-        int poll_timeout_ms = (DEVICE_ID == MIYOO285) ? 500 : ((CHECK_SEC - elapsed_sec) * 1000);
-        int poll_result = poll(fds, 1, poll_timeout_ms);
-
-        if (poll_result > 0) {
+        /* Poll every ~1000ms so periodic checks run about once per second.
+         * We keep existing logic that uses elapsed_sec to accumulate toward
+         * CHECK_SEC for hibernate timing. */
+        if (poll(fds, 1, 1000) > 0) {
             if (!keyinput_isValid())
                 continue;
             val = ev.value;
@@ -800,7 +770,7 @@ int main(void)
                             setVolumeRaw(0, -3);
                         break;
                     case SELECT:
-                        if (IS_MIYOO_PLUS_OR_FLIP())
+                        if (DEVICE_ID == MIYOO285 || DEVICE_ID == MIYOO354)
                             break; // disable this shortcut for MMP/MMF
                         // SELECT + L2 : brightness down
                         if (config_flag_get(".altBrightness"))
@@ -838,7 +808,7 @@ int main(void)
                             setVolumeRaw(0, +3);
                         break;
                     case SELECT:
-                        if (IS_MIYOO_PLUS_OR_FLIP())
+                        if (DEVICE_ID == MIYOO285 || DEVICE_ID == MIYOO354)
                             break; // disable this shortcut for MMP/MMF
                         // SELECT + R2 : brightness up
                         if (config_flag_get(".altBrightness"))
@@ -1062,57 +1032,12 @@ int main(void)
             }
 
             hibernate_start = getMilliseconds();
+            elapsed_sec = (hibernate_start - ticks) / 1000;
+            if (elapsed_sec < CHECK_SEC)
+                continue;
         }
 
-        // Check lid state for Miyoo Mini Flip - poll every iteration (500ms)
-        if (DEVICE_ID == MIYOO285) {
-            current_lid_state = read_lid_state();
-
-            if (current_lid_state != -1 && last_lid_state != -1 &&
-                current_lid_state != last_lid_state) {
-
-                printf_debug("Lid state change: %d -> %d", last_lid_state, current_lid_state);
-
-                if (current_lid_state == 0) {
-                    printf_debug("Lid closed detected, action: %d", settings.lid_close_action);
-
-                    switch (settings.lid_close_action) {
-                    case 0: // Suspend
-                        if (settings.disable_standby) {
-                            deepsleep();
-                        }
-                        else {
-                            turnOffScreen();
-                            hibernate_start = getMilliseconds();
-                        }
-                        break;
-                    case 1: // Shutdown
-                        print_debug("Shutting down due to lid close");
-                        deepsleep();
-                        break;
-                    case 2: // Nothing
-                        print_debug("Lid close action: Nothing");
-                        break;
-                    }
-                }
-                else {
-                    print_debug("Lid opened detected");
-                }
-
-                last_lid_state = current_lid_state;
-            }
-            // Update last_lid_state even if it hasn't changed to handle initial -1 case
-            else if (current_lid_state != -1 && last_lid_state == -1) {
-                last_lid_state = current_lid_state;
-            }
-        }
-
-        checkHeadphoneJack();
-
-        elapsed_sec = (getMilliseconds() - ticks) / 1000;
-        if (elapsed_sec < CHECK_SEC)
-            continue;
-
+        // Comes here every CHECK_SEC(def:15) seconds interval
         if (delete_flag) {
             if (exists("/tmp/state_changed")) {
                 system_state_update();
@@ -1144,6 +1069,75 @@ int main(void)
         // Check bluelight filter
         if (settings.blue_light_schedule) {
             system("/mnt/SDCARD/.tmp_update/script/blue_light.sh check");
+        }
+
+        // Check lid state for Miyoo Mini Flip
+        if (DEVICE_ID == MIYOO285) {
+
+            /* Only log when we are about to actually read the lid sensor.
+             * The surrounding loop runs every CHECK_SEC (15) seconds,
+             * so this avoids a verbose message on every tick and keeps
+             * a single message when the check occurs. */
+
+                current_lid_state = read_lid_state();
+                
+                if (current_lid_state != last_lid_state) {
+                    printf_debug("Lid state change: %d -> %d", last_lid_state, current_lid_state);
+                }
+                
+                if (current_lid_state != -1 && last_lid_state != -1 && 
+                    current_lid_state != last_lid_state) {
+                    
+                    if (current_lid_state == 0) {
+                        /* If we recently woke due to lid open, ignore an immediate
+                         * close that can happen as part of a close/open/close
+                         * bounce sequence. Check marker file /tmp/.lid_woke. */
+                        bool ignore_close = false;
+                        struct stat swstat;
+                        if (stat("/tmp/.lid_woke", &swstat) == 0) {
+                            time_t now = time(NULL);
+                            if ((now - swstat.st_mtime) <= 1) {
+                                ignore_close = true;
+                            }
+                        }
+
+                        if (ignore_close) {
+                            print_debug("唤醒后不久被忽略的盖子关闭");
+                            /* remove marker to avoid permanently ignoring closes */
+                            remove("/tmp/.lid_woke");
+                            last_lid_state = current_lid_state;
+                            continue;
+                        }
+
+                        printf_debug("Lid closed detected, action: %d", settings.lid_close_action);
+                        
+                        switch (settings.lid_close_action) {
+                            case 0: // Suspend
+                                if (settings.disable_standby) {
+                                    deepsleep();
+                                }
+                                else {
+                                    turnOffScreen();
+                                }
+                                break;
+                            case 1: // Shutdown
+                                sync();
+                                print_debug("Shutting down due to lid close");
+                                deepsleep();
+                               // system("shutdown");
+                                break;
+                            case 2: // Nothing
+                                print_debug("Lid close action: Nothing");
+                                break;
+                        }
+                    }
+                    else {
+                        // Lid opened - resume handled by suspend_exec
+                        print_debug("Lid opened detected");
+                    }
+                }
+                
+                last_lid_state = current_lid_state;
         }
 
         // Quit RetroArch / auto-save when battery too low
