@@ -16,6 +16,7 @@ main() {
     # Set model ID based on hardware detection
     if [ -e /sys/devices/soc0/soc/soc:hall-mh248/hallvalue ] || [ -e /dev/input/event1 ]; then
         export DEVICE_ID=$MODEL_MMF
+        change_resolution "752x560"
     elif axp 0 > /dev/null 2>&1; then
         export DEVICE_ID=$MODEL_MMP
     else
@@ -796,8 +797,10 @@ init_system() {
     ip addr add 127.0.0.1/8 dev lo
     ifconfig lo up
 
-    if [ $DEVICE_ID -eq $MODEL_MMP ] && [ -f $sysdir/config/.lcdvolt ]; then
-        $sysdir/script/lcdvolt.sh 2> /dev/null
+    if [ $DEVICE_ID -eq $MODEL_MMF ] || [ $DEVICE_ID -eq $MODEL_MMP ]; then
+        if [ -f $sysdir/config/.lcdvolt ]; then
+            $sysdir/script/lcdvolt.sh 2> /dev/null
+        fi
     fi
 
     start_audioserver
